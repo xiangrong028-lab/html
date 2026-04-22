@@ -1,0 +1,938 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>地图工具 - 坐标记忆版</title>
+    <!-- Leaflet 核心库 -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script>
+        let map, markers = [], mapInitialized = false;
+        let lastSavedCoord = { lat: null, lng: null };
+        let currentMouseCoords = { lat: 0, lng: 0 };
+        let dashLineLayer = null;
+        
+        const centerLat = 30.5728, centerLng = 104.0666;
+        const defaultPoints = [
+            { lat: 30.404313, lng: 104.113863 },
+            { lat: 30.404309, lng: 104.115066 },
+            { lat: 30.405295, lng: 104.114484 },
+            { lat: 30.404684, lng: 104.114420 },
+            { lat: 30.404945, lng: 104.114529 }
+        ];
+        
+        const colors = ['#4ECDC4', '#4ECDC4', '#4ECDC4', '#F97316', '#8B5CF6'];
+        
+        // ==================== Cookie 存储模块 ====================
+        const COOKIE_NAME = 'map_points_coords';
+        const COOKIE_EXPIRY_DAYS = 365;
+        
+        // 保存当前5个点的坐标到 Cookie
+        function savePointsToCookie() {
+            if (!document.getElementById('lat1')) return; // DOM未就绪
+            const points = [];
+            for (let i = 1; i <= 5; i++) {
+                const latEl = document.getElementById(`lat${i}`);
+                const lngEl = document.getElementById(`lng${i}`);
+                if (latEl && lngEl) {
+                    let lat = parseFloat(latEl.value);
+                    let lng = parseFloat(lngEl.value);
+                    // 存储原始字符串值，但保留有效性判断；若无效则存null，但一般不会
+                    if (isNaN(lat) || isNaN(lng)) {
+                        points.push({ lat: null, lng: null });
+                    } else {
+                        points.push({ lat: lat, lng: lng });
+                    }
+                } else {
+                    points.push({ lat: null, lng: null });
+                }
+            }
+            const dataStr = JSON.stringify(points);
+            const expires = new Date();
+            expires.setTime(expires.getTime() + COOKIE_EXPIRY_DAYS * 24 * 60 * 60 * 1000);
+            document.cookie = `${COOKIE_NAME}=${encodeURIComponent(dataStr)}; expires=${expires.toUTCString()}; path=/; SameSite=Lax`;
+        }
+        
+        // 从 Cookie 读取坐标，返回 points 数组（如果有效且完整则返回，否则返回 null）
+        function loadPointsFromCookie() {
+            const nameEQ = COOKIE_NAME + "=";
+            const ca = document.cookie.split(';');
+            for(let i = 0; i < ca.length; i++) {
+                let c = ca[i];
+                while (c.charAt(0) === ' ') c = c.substring(1, c.length);
+                if (c.indexOf(nameEQ) === 0) {
+                    const value = c.substring(nameEQ.length, c.length);
+                    try {
+                        const decoded = decodeURIComponent(value);
+                        const points = JSON.parse(decoded);
+                        if (Array.isArray(points) && points.length === 5) {
+                            // 校验每个点是否都是有效的数字（经纬度范围）
+                            let allValid = true;
+                            for (let p of points) {
+                                if (p.lat === null || p.lng === null || isNaN(p.lat) || isNaN(p.lng)) {
+                                    allValid = false;
+                                    break;
+                                }
+                                if (p.lat < -90 || p.lat > 90 || p.lng < -180 || p.lng > 180) {
+                                    allValid = false;
+                                    break;
+                                }
+                            }
+                            if (allValid) return points;
+                        }
+                    } catch(e) { /* 解析失败，返回 null */ }
+                    break;
+                }
+            }
+            return null;
+        }
+        
+        // 用 cookie 中的坐标填充输入框（如果有），否则使用默认值
+        function fillInputsFromCookieOrDefault() {
+            const savedPoints = loadPointsFromCookie();
+            if (savedPoints) {
+                for (let i = 0; i < 5; i++) {
+                    const lat = savedPoints[i].lat;
+                    const lng = savedPoints[i].lng;
+                    if (lat !== null && lng !== null && !isNaN(lat) && !isNaN(lng)) {
+                        document.getElementById(`lat${i+1}`).value = lat.toFixed(6);
+                        document.getElementById(`lng${i+1}`).value = lng.toFixed(6);
+                    } else {
+                        // 后备：使用默认值
+                        document.getElementById(`lat${i+1}`).value = defaultPoints[i].lat.toFixed(6);
+                        document.getElementById(`lng${i+1}`).value = defaultPoints[i].lng.toFixed(6);
+                    }
+                }
+                showToast('📀 已恢复上次保存的坐标', false, 1500);
+            } else {
+                // 无 cookie 时填入默认预设
+                for (let i = 0; i < 5; i++) {
+                    document.getElementById(`lat${i+1}`).value = defaultPoints[i].lat.toFixed(6);
+                    document.getElementById(`lng${i+1}`).value = defaultPoints[i].lng.toFixed(6);
+                }
+                // 首次加载，保存默认到 cookie
+                savePointsToCookie();
+            }
+        }
+        // ========================================================
+        
+        function calculateDistance(lat1, lng1, lat2, lng2) {
+            const R = 6371000;
+            const dLat = (lat2 - lat1) * Math.PI / 180;
+            const dLng = (lng2 - lng1) * Math.PI / 180;
+            const a = Math.sin(dLat/2)**2 + Math.cos(lat1*Math.PI/180) * Math.cos(lat2*Math.PI/180) * Math.sin(dLng/2)**2;
+            return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+        }
+        
+        // 核心更新：展示多个距离（1-2, 1-3, 2-3, 4-5）紧凑水平排列
+        function updateMultipleDistances() {
+            // 获取所有点的坐标
+            const points = [];
+            for (let i = 1; i <= 5; i++) {
+                const lat = parseFloat(document.getElementById(`lat${i}`)?.value);
+                const lng = parseFloat(document.getElementById(`lng${i}`)?.value);
+                if (!isNaN(lat) && !isNaN(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
+                    points.push({ lat, lng, idx: i });
+                } else {
+                    points.push(null);
+                }
+            }
+            
+            // 定义需要展示的距离对: [点索引1, 点索引2, 标签前缀]
+            const pairs = [
+                { a: 1, b: 2, label: '1-2' },
+                { a: 1, b: 3, label: '1-3' },
+                { a: 2, b: 3, label: '2-3' },
+                { a: 4, b: 5, label: '4-5' }
+            ];
+            
+            const distanceValues = [];
+            for (let pair of pairs) {
+                const pA = points[pair.a - 1];
+                const pB = points[pair.b - 1];
+                if (pA && pB) {
+                    const d = calculateDistance(pA.lat, pA.lng, pB.lat, pB.lng);
+                    distanceValues.push({ label: pair.label, distance: d, valid: true });
+                } else {
+                    distanceValues.push({ label: pair.label, distance: null, valid: false });
+                }
+            }
+            
+            const container = document.getElementById('distancesCompactContainer');
+            if (!container) return;
+            
+            container.innerHTML = '';
+            distanceValues.forEach(item => {
+                const card = document.createElement('div');
+                card.className = 'compact-distance-item';
+                const labelSpan = document.createElement('div');
+                labelSpan.className = 'compact-distance-label';
+                labelSpan.textContent = item.label;
+                const valueSpan = document.createElement('div');
+                valueSpan.className = 'compact-distance-value';
+                if (item.valid) {
+                    const dist = item.distance;
+                    valueSpan.innerHTML = dist < 1000 ? `${dist.toFixed(1)} m` : `${(dist/1000).toFixed(2)} km`;
+                } else {
+                    valueSpan.innerHTML = '---';
+                }
+                card.appendChild(labelSpan);
+                card.appendChild(valueSpan);
+                container.appendChild(card);
+            });
+        }
+        
+        function updateDashLine() {
+            if (!mapInitialized) return;
+            const lat4 = parseFloat(document.getElementById('lat4')?.value);
+            const lng4 = parseFloat(document.getElementById('lng4')?.value);
+            const lat5 = parseFloat(document.getElementById('lat5')?.value);
+            const lng5 = parseFloat(document.getElementById('lng5')?.value);
+            if (dashLineLayer) {
+                map.removeLayer(dashLineLayer);
+                dashLineLayer = null;
+            }
+            if (!isNaN(lat4) && !isNaN(lng4) && !isNaN(lat5) && !isNaN(lng5) &&
+                lat4 >= -90 && lat4 <= 90 && lng4 >= -180 && lng4 <= 180 &&
+                lat5 >= -90 && lat5 <= 90 && lng5 >= -180 && lng5 <= 180) {
+                dashLineLayer = L.polyline(
+                    [[lat4, lng4], [lat5, lng5]],
+                    { color: '#F97316', weight: 3, dashArray: '8, 8', opacity: 0.8 }
+                ).addTo(map);
+            }
+        }
+        
+        function showToast(msg, isErr = false, dur = 1800) {
+            const toast = document.getElementById('toastMsg');
+            if (!toast) return;
+            toast.textContent = msg;
+            toast.style.background = isErr ? '#b91c1cdd' : '#1e293bdd';
+            toast.classList.add('show');
+            setTimeout(() => toast.classList.remove('show'), dur);
+        }
+        
+        function copyToClipboard(text) {
+            if (navigator.clipboard?.writeText) navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
+            else fallbackCopy(text);
+        }
+        function fallbackCopy(text) {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed'; ta.style.top = '-9999px';
+            document.body.appendChild(ta);
+            ta.select();
+            try { document.execCommand('copy'); } catch(e) {}
+            document.body.removeChild(ta);
+        }
+        
+        function clearMarkers() {
+            markers.forEach(m => map?.removeLayer(m));
+            markers = [];
+        }
+        
+        function createPointIcon(color, text, isSignal = false) {
+            let displayText = text;
+            return L.divIcon({
+                html: `<div style="width:30px;height:30px;background:${color};border-radius:50%;border:3px solid white;display:flex;align-items:center;justify-content:center;box-shadow:0 3px 10px rgba(0,0,0,0.3);font-weight:bold;color:white;font-size:14px;font-family:monospace;">${displayText}</div>`,
+                iconSize: [30, 30],
+                iconAnchor: [15, 15],
+                popupAnchor: [0, -15],
+                className: 'circle-marker'
+            });
+        }
+        
+        function refreshMapPointsAndLines() {
+            if (!mapInitialized) return;
+            const points = [];
+            for (let i = 1; i <= 5; i++) {
+                const lat = parseFloat(document.getElementById(`lat${i}`)?.value);
+                const lng = parseFloat(document.getElementById(`lng${i}`)?.value);
+                if (!isNaN(lat) && !isNaN(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
+                    points.push({ lat, lng, index: i, color: colors[i-1] });
+                }
+            }
+            clearMarkers();
+            points.forEach(point => {
+                const isSignal = (point.index === 4 || point.index === 5);
+                const icon = createPointIcon(point.color, point.index.toString(), isSignal);
+                const marker = L.marker([point.lat, point.lng], { icon })
+                    .bindPopup(`
+                        <div style="text-align:center;padding:5px;min-width:150px;">
+                            <strong style="color:${point.color};font-size:14px;">${isSignal ? '📡 信号点' : '📍 点'} ${point.index}</strong><br/>
+                            <span style="color:#334155;font-size:12px;">${point.lat.toFixed(6)}°, ${point.lng.toFixed(6)}°</span><br/>
+                            <button class="popup-copy-btn" data-lat="${point.lat.toFixed(6)}" data-lng="${point.lng.toFixed(6)}" style="margin-top:6px;background:#3b82f6;border:none;border-radius:20px;color:white;font-size:10px;padding:3px 10px;cursor:pointer;">📋 复制坐标</button>
+                        </div>
+                    `, { maxWidth: 200 })
+                    .addTo(map);
+                marker.on('popupopen', () => {
+                    setTimeout(() => {
+                        const btn = document.querySelector('.popup-copy-btn');
+                        if (btn && !btn.hasListener) {
+                            btn.hasListener = true;
+                            btn.addEventListener('click', (e) => {
+                                e.stopPropagation();
+                                const lat = btn.getAttribute('data-lat');
+                                const lng = btn.getAttribute('data-lng');
+                                const txt = `${lat}, ${lng}`;
+                                copyToClipboard(txt);
+                                lastSavedCoord = { lat: parseFloat(lat), lng: parseFloat(lng) };
+                                showToast(`已复制: ${txt}`, false);
+                            });
+                        }
+                    }, 50);
+                });
+                markers.push(marker);
+            });
+            if (points.length > 0) {
+                if (points.length === 1) map.setView([points[0].lat, points[0].lng], 17);
+                else {
+                    const bounds = L.latLngBounds(points.map(p => [p.lat, p.lng]));
+                    map.fitBounds(bounds, { padding: [50, 50] });
+                }
+            }
+            // 更新多个距离指标
+            updateMultipleDistances();
+            updateDashLine();
+            
+            // 每次刷新后自动保存当前坐标到 Cookie (确保任何修改都被记忆)
+            savePointsToCookie();
+        }
+        
+        let debounceTimer = null;
+        function scheduleRefresh() {
+            if (debounceTimer) clearTimeout(debounceTimer);
+            debounceTimer = setTimeout(() => {
+                if (mapInitialized) refreshMapPointsAndLines();
+                debounceTimer = null;
+            }, 30);
+        }
+        
+        function bindRealtimeInputEvents() {
+            const ids = ['lat1','lng1','lat2','lng2','lat3','lng3','lat4','lng4','lat5','lng5'];
+            ids.forEach(id => {
+                const el = document.getElementById(id);
+                if (el) {
+                    el.addEventListener('input', scheduleRefresh);
+                    el.addEventListener('change', scheduleRefresh);
+                }
+            });
+        }
+        
+        function loadDefaultPoints() {
+            if (!mapInitialized) { setTimeout(() => mapInitialized && loadDefaultPoints(), 100); return; }
+            // 重置为硬编码默认点
+            for (let i = 0; i < 5; i++) {
+                document.getElementById(`lat${i+1}`).value = defaultPoints[i].lat.toFixed(6);
+                document.getElementById(`lng${i+1}`).value = defaultPoints[i].lng.toFixed(6);
+            }
+            refreshMapPointsAndLines();  // 内部会保存cookie覆盖旧值
+            showToast('已重置为初始点位并保存', false);
+        }
+        
+        function onMapClick(e) {
+            const { lat, lng } = e.latlng;
+            lastSavedCoord = { lat, lng };
+            copyToClipboard(`${lat.toFixed(6)}, ${lng.toFixed(6)}`);
+            showToast(`📍 已保存坐标: ${lat.toFixed(6)}, ${lng.toFixed(6)}`, false, 1500);
+        }
+        
+        function pasteSavedCoordToPoint(idx) {
+            if (lastSavedCoord.lat === null || lastSavedCoord.lng === null) { showToast('⚠️ 请先点击地图保存坐标', true); return; }
+            const latInp = document.getElementById(`lat${idx}`);
+            const lngInp = document.getElementById(`lng${idx}`);
+            if (!latInp) return;
+            latInp.value = lastSavedCoord.lat.toFixed(6);
+            lngInp.value = lastSavedCoord.lng.toFixed(6);
+            latInp.classList.add('input-highlight');
+            lngInp.classList.add('input-highlight');
+            setTimeout(() => {
+                latInp.classList.remove('input-highlight');
+                lngInp.classList.remove('input-highlight');
+            }, 500);
+            showToast(`点 ${idx} 已粘贴: ${lastSavedCoord.lat.toFixed(6)}, ${lastSavedCoord.lng.toFixed(6)}`, false);
+            refreshMapPointsAndLines();  // 触发刷新并保存cookie
+        }
+        
+        function initMap() {
+            try {
+                map = L.map('map', { center: [centerLat, centerLng], zoom: 16, zoomControl: true });
+                L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', {
+                    attribution: '&copy; OSM & CartoDB', subdomains: 'abcd', maxZoom: 20
+                }).addTo(map);
+                L.control.zoom({ position: 'bottomright' }).addTo(map);
+                map.on('click', onMapClick);
+                map.on('mousemove', e => {
+                    currentMouseCoords = e.latlng;
+                    document.getElementById('mouseLat').textContent = e.latlng.lat.toFixed(7);
+                    document.getElementById('mouseLng').textContent = e.latlng.lng.toFixed(7);
+                });
+                map.on('mouseout', () => {
+                    document.getElementById('mouseLat').textContent = '--';
+                    document.getElementById('mouseLng').textContent = '--';
+                });
+                mapInitialized = true;
+                
+                // 重要：先尝试从cookie恢复坐标，若无则填入默认值（内部自动保存）
+                fillInputsFromCookieOrDefault();
+                
+                // 刷新地图标记和距离显示
+                refreshMapPointsAndLines();
+                bindRealtimeInputEvents();
+            } catch(e) {
+                showToast('地图加载失败', true);
+            }
+        }
+        
+        function bindStaticEvents() {
+            document.querySelectorAll('.paste-btn').forEach(btn => {
+                const newBtn = btn.cloneNode(true);
+                btn.parentNode.replaceChild(newBtn, btn);
+                newBtn.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    const target = newBtn.getAttribute('data-target');
+                    if (target) pasteSavedCoordToPoint(parseInt(target));
+                });
+            });
+            const showBtn = document.getElementById('showPointsBtn');
+            const loadBtn = document.getElementById('loadDefaultBtn');
+            if (showBtn) {
+                const newShow = showBtn.cloneNode(true);
+                showBtn.parentNode.replaceChild(newShow, showBtn);
+                newShow.addEventListener('click', () => {
+                    refreshMapPointsAndLines();
+                    showToast('已刷新地图标记', false);
+                });
+            }
+            if (loadBtn) {
+                const newLoad = loadBtn.cloneNode(true);
+                loadBtn.parentNode.replaceChild(newLoad, loadBtn);
+                newLoad.addEventListener('click', loadDefaultPoints);
+            }
+        }
+        
+        window.addEventListener('load', () => {
+            initMap();
+            setTimeout(bindStaticEvents, 100);
+        });
+        
+        window.refreshMapPointsAndLines = refreshMapPointsAndLines;
+    </script>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        
+        html, body {
+            width: 100%;
+            height: 100%;
+            font-family: 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
+            overflow-x: hidden;
+        }
+        
+        body {
+            background: #eef2f7;
+            overflow-x: hidden;
+        }
+        
+        .container {
+            width: 100%;
+            height: 100vh;
+            display: grid;
+            grid-template-columns: 1fr 360px;
+            transition: all 0.2s;
+            overflow-x: hidden;
+        }
+        
+        /* 右侧面板样式 */
+        .input-panel {
+            background: rgba(255, 255, 255, 0.96);
+            padding: 12px 14px;
+            overflow-y: auto;
+            overflow-x: hidden;
+            box-shadow: -4px 0 20px rgba(0, 0, 0, 0.08);
+            z-index: 10;
+            display: flex;
+            flex-direction: column;
+            border-left: 1px solid rgba(0,0,0,0.05);
+            word-wrap: break-word;
+        }
+        
+        .scrollable-content {
+            flex: 1;
+            overflow-y: auto;
+            overflow-x: hidden;
+            padding-right: 2px;
+        }
+        
+        /* 鼠标坐标卡片 */
+        .mouse-coords-panel {
+            background: linear-gradient(135deg, #f0f9ff 0%, #e0f2fe 100%);
+            border-radius: 16px;
+            padding: 12px 14px;
+            margin-bottom: 14px;
+            color: #1e293b;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
+            border: 1px solid #bae6fd;
+        }
+        
+        .coords-display-horizontal {
+            display: flex;
+            gap: 16px;
+            align-items: stretch;
+            justify-content: space-around;
+            background: white;
+            padding: 10px 14px;
+            border-radius: 14px;
+            font-family: monospace;
+            margin-bottom: 8px;
+            border: 1px solid #cbd5e1;
+        }
+        
+        .coord-item {
+            flex: 1;
+            text-align: center;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 6px;
+        }
+        
+        .coord-label {
+            font-size: 0.75rem;
+            font-weight: 600;
+            color: #475569;
+            background: #f1f5f9;
+            padding: 3px 12px;
+            border-radius: 20px;
+        }
+        
+        .coord-value {
+            font-size: 1rem;
+            font-weight: 700;
+            color: #0284c7;
+            background: #f8fafc;
+            padding: 5px 10px;
+            border-radius: 12px;
+            width: 100%;
+            font-family: monospace;
+        }
+        
+        .click-hint {
+            background: #e6f7ff;
+            border-radius: 10px;
+            padding: 6px 10px;
+            margin-top: 6px;
+            font-size: 0.7rem;
+            text-align: center;
+            color: #0369a1;
+            border: 1px solid #bae6fd;
+        }
+        
+        /* 紧凑距离卡片区域 */
+        .multi-distance-card {
+            background: linear-gradient(135deg, #fef9e3, #fef3c7);
+            border-radius: 16px;
+            padding: 12px 10px;
+            margin-bottom: 14px;
+            border: 1px solid #fde047;
+            box-shadow: 0 2px 6px rgba(0,0,0,0.04);
+        }
+        
+        .distances-title {
+            font-size: 0.7rem;
+            font-weight: 700;
+            color: #b45309;
+            text-align: center;
+            margin-bottom: 10px;
+            letter-spacing: 0.5px;
+            background: #fffbeb;
+            display: inline-block;
+            width: 100%;
+        }
+        
+        .distances-compact-row {
+            display: flex;
+            flex-direction: row;
+            justify-content: space-between;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+        
+        .compact-distance-item {
+            flex: 1;
+            min-width: 60px;
+            background: white;
+            border-radius: 28px;
+            padding: 5px 6px;
+            text-align: center;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+            border: 1px solid #fed7aa;
+            transition: all 0.1s ease;
+        }
+        
+        .compact-distance-label {
+            font-size: 0.65rem;
+            font-weight: 800;
+            color: #92400e;
+            background: #ffedd5;
+            display: inline-block;
+            padding: 2px 8px;
+            border-radius: 20px;
+            margin-bottom: 4px;
+            letter-spacing: 0.3px;
+        }
+        
+        .compact-distance-value {
+            font-size: 0.75rem;
+            font-weight: 800;
+            color: #ea580c;
+            font-family: 'Courier New', monospace;
+            white-space: nowrap;
+        }
+        
+        .location-group {
+            margin-bottom: 12px;
+            padding: 10px 12px;
+            background: #f8fafc;
+            border-radius: 16px;
+            border: 1px solid #e2e8f0;
+            transition: all 0.1s ease;
+        }
+        
+        .point-header-row {
+            display: grid;
+            grid-template-columns: 1fr auto 1fr;
+            align-items: center;
+            margin-bottom: 12px;
+        }
+        
+        .paste-btn {
+            background: linear-gradient(135deg, #10b981, #059669);
+            border: none;
+            border-radius: 30px;
+            padding: 5px 12px;
+            font-size: 0.75rem;
+            font-weight: 600;
+            color: white;
+            cursor: pointer;
+            transition: all 0.2s;
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            white-space: nowrap;
+            justify-self: start;
+        }
+        
+        .paste-btn:hover {
+            background: linear-gradient(135deg, #059669, #047857);
+            transform: scale(0.97);
+        }
+        
+        .point-title {
+            background: #e2e8f0;
+            padding: 4px 12px;
+            border-radius: 24px;
+            font-size: 0.75rem;
+            font-weight: 600;
+            color: #1e293b;
+            white-space: nowrap;
+        }
+        
+        .input-row {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 10px;
+        }
+        
+        .input-field {
+            display: flex;
+            flex-direction: column;
+            min-width: 0;
+        }
+        
+        label {
+            font-size: 0.7rem;
+            font-weight: 600;
+            color: #475569;
+            margin-bottom: 4px;
+        }
+        
+        input[type="number"] {
+            padding: 8px 10px;
+            border: 1.5px solid #e2e8f0;
+            border-radius: 12px;
+            font-size: 0.8rem;
+            background: white;
+            font-family: monospace;
+            width: 100%;
+            transition: all 0.15s;
+        }
+        
+        input[type="number"]:focus {
+            outline: none;
+            border-color: #3b82f6;
+            box-shadow: 0 0 0 2px rgba(59,130,246,0.2);
+        }
+        
+        .button-row {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 10px;
+            margin: 14px 0 6px;
+        }
+        
+        .action-btn {
+            padding: 8px 6px;
+            border: none;
+            border-radius: 30px;
+            font-size: 0.8rem;
+            font-weight: 600;
+            cursor: pointer;
+            text-align: center;
+            white-space: nowrap;
+        }
+        
+        .btn-show {
+            background: linear-gradient(105deg, #2563eb, #4f46e5);
+            color: white;
+        }
+        
+        .btn-show:hover {
+            transform: translateY(-1px);
+        }
+        
+        .btn-init {
+            background: #10b981;
+            color: white;
+        }
+        
+        .btn-init:hover {
+            background: #059669;
+        }
+        
+        #map {
+            width: 100%;
+            height: 100%;
+            z-index: 1;
+            cursor: crosshair;
+        }
+        
+        .toast-message {
+            position: fixed;
+            bottom: 20px;
+            left: 50%;
+            transform: translateX(-50%) scale(0.9);
+            background: #1e293bdd;
+            backdrop-filter: blur(12px);
+            color: white;
+            padding: 8px 20px;
+            border-radius: 40px;
+            font-size: 0.85rem;
+            z-index: 2000;
+            opacity: 0;
+            transition: opacity 0.2s;
+            pointer-events: none;
+            font-family: monospace;
+            white-space: nowrap;
+        }
+        
+        .toast-message.show {
+            opacity: 1;
+            transform: translateX(-50%) scale(1);
+        }
+        
+        @media (max-width: 768px) {
+            .container {
+                grid-template-columns: 1fr;
+                grid-template-rows: 1fr auto;
+            }
+            .input-panel {
+                max-height: 400px;
+                border-left: none;
+                border-top: 1px solid rgba(0,0,0,0.05);
+                box-shadow: 0 -4px 20px rgba(0, 0, 0, 0.08);
+            }
+            .toast-message {
+                white-space: normal;
+                font-size: 0.75rem;
+                max-width: 90%;
+            }
+            .action-btn, .paste-btn {
+                white-space: normal;
+            }
+            .input-row {
+                gap: 8px;
+            }
+            .point-header-row {
+                grid-template-columns: 1fr auto 1fr;
+                gap: 4px;
+            }
+            .point-title {
+                font-size: 0.7rem;
+                white-space: normal;
+                text-align: center;
+            }
+            .distances-compact-row {
+                gap: 6px;
+            }
+            .compact-distance-item {
+                min-width: 55px;
+            }
+            .compact-distance-value {
+                font-size: 0.7rem;
+                white-space: normal;
+                word-break: keep-all;
+            }
+        }
+        
+        @media (max-width: 480px) {
+            .input-row {
+                grid-template-columns: 1fr;
+            }
+            .button-row {
+                grid-template-columns: 1fr;
+            }
+            .coords-display-horizontal {
+                flex-direction: column;
+                gap: 8px;
+            }
+            .point-header-row {
+                grid-template-columns: 1fr auto 1fr;
+            }
+            .distances-compact-row {
+                flex-wrap: wrap;
+                justify-content: space-evenly;
+            }
+            .compact-distance-item {
+                flex: 0 0 auto;
+                min-width: 70px;
+            }
+        }
+        
+        .scrollable-content::-webkit-scrollbar {
+            width: 4px;
+        }
+        
+        @keyframes highlight-pulse {
+            0% { border-color: #10b981; box-shadow: 0 0 0 0 rgba(16,185,129,0.4); }
+            50% { border-color: #34d399; box-shadow: 0 0 0 2px rgba(16,185,129,0.2); }
+            100% { border-color: #e2e8f0; box-shadow: none; }
+        }
+        
+        .input-highlight {
+            animation: highlight-pulse 0.5s ease-out;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div id="map"></div>
+        <div class="input-panel">
+            <div class="scrollable-content">
+                <div class="mouse-coords-panel">
+                    <div class="coords-display-horizontal">
+                        <div class="coord-item">
+                            <span class="coord-label">🌐 纬度</span>
+                            <span class="coord-value" id="mouseLat">--</span>
+                        </div>
+                        <div class="coord-item">
+                            <span class="coord-label">🗺️ 经度</span>
+                            <span class="coord-value" id="mouseLng">--</span>
+                        </div>
+                    </div>
+                    <div class="click-hint">
+                        🖱️ 点击地图任意位置 → 自动保存坐标并复制到剪贴板
+                    </div>
+                </div>
+                
+                <!-- 距离卡片：1-2, 1-3, 2-3, 4-5 水平紧凑排列 -->
+                <div class="multi-distance-card">
+                    <div class="distances-title">📏 关键点对距离 (米/公里)</div>
+                    <div class="distances-compact-row" id="distancesCompactContainer">
+                        <!-- 动态生成四个距离项 -->
+                        <div class="compact-distance-item"><div class="compact-distance-label">1-2</div><div class="compact-distance-value">---</div></div>
+                        <div class="compact-distance-item"><div class="compact-distance-label">1-3</div><div class="compact-distance-value">---</div></div>
+                        <div class="compact-distance-item"><div class="compact-distance-label">2-3</div><div class="compact-distance-value">---</div></div>
+                        <div class="compact-distance-item"><div class="compact-distance-label">4-5</div><div class="compact-distance-value">---</div></div>
+                    </div>
+                </div>
+                
+                <!-- 点1 - 粘贴按钮靠左，标题居中 -->
+                <div class="location-group" data-point="1">
+                    <div class="point-header-row">
+                        <button class="paste-btn" data-target="1">📋 粘贴坐标</button>
+                        <span class="point-title">📍 点 1</span>
+                        <div></div>
+                    </div>
+                    <div class="input-row">
+                        <div class="input-field"><label>纬度</label><input type="number" id="lat1" step="0.000001" placeholder="30.404313"></div>
+                        <div class="input-field"><label>经度</label><input type="number" id="lng1" step="0.000001" placeholder="104.113863"></div>
+                    </div>
+                </div>
+                
+                <!-- 点2 -->
+                <div class="location-group" data-point="2">
+                    <div class="point-header-row">
+                        <button class="paste-btn" data-target="2">📋 粘贴坐标</button>
+                        <span class="point-title">📍 点 2</span>
+                        <div></div>
+                    </div>
+                    <div class="input-row">
+                        <div class="input-field"><label>纬度</label><input type="number" id="lat2" step="0.000001" placeholder="30.404309"></div>
+                        <div class="input-field"><label>经度</label><input type="number" id="lng2" step="0.000001" placeholder="104.115066"></div>
+                    </div>
+                </div>
+                
+                <!-- 点3 -->
+                <div class="location-group" data-point="3">
+                    <div class="point-header-row">
+                        <button class="paste-btn" data-target="3">📋 粘贴坐标</button>
+                        <span class="point-title">📍 点 3</span>
+                        <div></div>
+                    </div>
+                    <div class="input-row">
+                        <div class="input-field"><label>纬度</label><input type="number" id="lat3" step="0.000001" placeholder="30.405295"></div>
+                        <div class="input-field"><label>经度</label><input type="number" id="lng3" step="0.000001" placeholder="104.114484"></div>
+                    </div>
+                </div>
+                
+                <!-- 点4 - 信号标记 -->
+                <div class="location-group" data-point="4">
+                    <div class="point-header-row">
+                        <button class="paste-btn" data-target="4">📋 粘贴坐标</button>
+                        <span class="point-title">📍 点 4 </span>
+                        <div></div>
+                    </div>
+                    <div class="input-row">
+                        <div class="input-field"><label>纬度</label><input type="number" id="lat4" step="0.000001" placeholder="30.404684"></div>
+                        <div class="input-field"><label>经度</label><input type="number" id="lng4" step="0.000001" placeholder="104.114420"></div>
+                    </div>
+                </div>
+                
+                <!-- 点5 - 信号标记 -->
+                <div class="location-group" data-point="5">
+                    <div class="point-header-row">
+                        <button class="paste-btn" data-target="5">📋 粘贴坐标</button>
+                        <span class="point-title">📍 点 5 </span>
+                        <div></div>
+                    </div>
+                    <div class="input-row">
+                        <div class="input-field"><label>纬度</label><input type="number" id="lat5" step="0.000001" placeholder="30.405200"></div>
+                        <div class="input-field"><label>经度</label><input type="number" id="lng5" step="0.000001" placeholder="104.115200"></div>
+                    </div>
+                </div>
+                
+                <div class="button-row">
+                    <button class="action-btn btn-show" id="showPointsBtn">✨ 刷新点位</button>
+                    <button class="action-btn btn-init" id="loadDefaultBtn">🏠 初始位置</button>
+                </div>
+            </div>
+        </div>
+    </div>
+    <div id="toastMsg" class="toast-message">✅ 坐标已保存</div>
+</body>
+</html>
